@@ -4,16 +4,14 @@ import json
 import os
 import re
 import sys
+import time
 
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 from ddgs import DDGS
-from google import genai
-from google.genai import types
 
 API_URL = "https://agents-course-unit4-scoring.hf.space"
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 
 def web_search(query: str) -> str:
@@ -65,9 +63,16 @@ def download_attachment(task_id: str, file_name: str):
     return None
 
 
+def extract_final_answer(text: str) -> str:
+    text = (text or "").strip()
+    match = re.search(r"FINAL ANSWER:\s*(.+)", text, flags=re.IGNORECASE)
+    ans = match.group(1).strip() if match else (text.splitlines()[-1].strip() if text else "")
+    return ans.strip("`\"' .")
+
+
 class GaiaAgent:
     def __init__(self):
-        self.client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        self.use_ollama = os.getenv("USE_OLLAMA", "0").strip() in ("1", "true", "yes")
         self.system_instruction = (
             "You are a precise GAIA benchmark assistant. Use tools when needed to verify facts, "
             "read pages, or compute values. Follow GAIA formatting rules: output a concise answer "
@@ -75,10 +80,109 @@ class GaiaAgent:
             "requested, and no trailing punctuation. End your response with:\n"
             "FINAL ANSWER: [YOUR FINAL ANSWER]"
         )
-        self.config = types.GenerateContentConfig(
-            system_instruction=self.system_instruction,
-            tools=[web_search, fetch_url, run_python, {"google_search": {}}],
-        )
+        if not self.use_ollama:
+            from google import genai
+            from google.genai import types
+            self.genai = genai
+            self.types = types
+            self.client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+            self.model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+            self.config = types.GenerateContentConfig(
+                system_instruction=self.system_instruction,
+                tools=[web_search, fetch_url, run_python, {"google_search": {}}],
+            )
+        else:
+            self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:14b")
+            self.ollama_url = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
+
+    def _call_gemini(self, prompt: str) -> str:
+        delays = [10, 20, 40]
+        for attempt in range(len(delays) + 1):
+            try:
+                resp = self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=self.config,
+                )
+                return extract_final_answer(resp.text or "")
+            except Exception as e:
+                msg = str(e)
+                if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) and attempt < len(delays):
+                    wait = delays[attempt]
+                    print(f"[429 quota hit] Waiting {wait}s before retry...")
+                    time.sleep(wait)
+                    continue
+                raise
+
+    def _call_ollama(self, prompt: str) -> str:
+        tools_spec = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "web_search",
+                    "description": "Search the web using DuckDuckGo.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "fetch_url",
+                    "description": "Fetch and extract text from a webpage URL.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"url": {"type": "string"}},
+                        "required": ["url"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_python",
+                    "description": "Execute Python code for math or pandas data inspection.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"code": {"type": "string"}},
+                        "required": ["code"],
+                    },
+                },
+            },
+        ]
+        tool_map = {
+            "web_search": lambda args: web_search(args.get("query", "")),
+            "fetch_url": lambda args: fetch_url(args.get("url", "")),
+            "run_python": lambda args: run_python(args.get("code", "")),
+        }
+        messages = [
+            {"role": "system", "content": self.system_instruction},
+            {"role": "user", "content": prompt},
+        ]
+        for _ in range(5):
+            r = requests.post(
+                self.ollama_url,
+                json={"model": self.ollama_model, "messages": messages, "tools": tools_spec, "stream": False},
+                timeout=120,
+            )
+            r.raise_for_status()
+            msg = r.json().get("message", {})
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                return extract_final_answer(msg.get("content", ""))
+            messages.append(msg)
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                fname = fn.get("name", "")
+                fargs = fn.get("arguments") or {}
+                if isinstance(fargs, str):
+                    fargs = json.loads(fargs or "{}")
+                out = tool_map[fname](fargs) if fname in tool_map else f"Unknown tool: {fname}"
+                messages.append({"role": "tool", "content": out})
+        return extract_final_answer(messages[-1].get("content", ""))
 
     def __call__(self, question: str, task_id: str = "", file_name: str = "") -> str:
         prompt = question
@@ -88,15 +192,9 @@ class GaiaAgent:
                 prompt += f"\n\nAttached file saved locally at: {local_file}"
             else:
                 prompt += f"\n\nNote: Question references attachment '{file_name}', which could not be downloaded from /files/{task_id}."
-        resp = self.client.models.generate_content(
-            model=MODEL_NAME,
-            contents=prompt,
-            config=self.config,
-        )
-        text = (resp.text or "").strip()
-        match = re.search(r"FINAL ANSWER:\s*(.+)", text, flags=re.IGNORECASE)
-        ans = match.group(1).strip() if match else text.splitlines()[-1].strip()
-        return ans.strip("`\"' .")
+        if self.use_ollama:
+            return self._call_ollama(prompt)
+        return self._call_gemini(prompt)
 
 
 def smoke_test():
@@ -124,6 +222,7 @@ def evaluate_and_submit():
             pred = f"ERROR: {e}"
         print(f"[{i}/{len(questions)}] {tid} -> {pred}")
         answers.append({"task_id": tid, "submitted_answer": pred})
+        time.sleep(3)
     with open("answers_cache.json", "w", encoding="utf-8") as f:
         json.dump(answers, f, indent=2, ensure_ascii=False)
     payload = {"username": username, "agent_code": agent_code, "answers": answers}
