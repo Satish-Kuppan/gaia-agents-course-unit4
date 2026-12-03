@@ -17,8 +17,12 @@ API_URL = "https://agents-course-unit4-scoring.hf.space"
 def web_search(query: str) -> str:
     try:
         with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=5))
-        return json.dumps(results, ensure_ascii=False)
+            results = list(ddgs.text(query, max_results=4))
+        compact = [
+            {"title": r.get("title", ""), "href": r.get("href", ""), "body": (r.get("body", ""))[:400]}
+            for r in results
+        ]
+        return json.dumps(compact, ensure_ascii=False)
     except Exception as e:
         return f"Search error: {e}"
 
@@ -31,7 +35,7 @@ def fetch_url(url: str) -> str:
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
         text = " ".join(soup.get_text(" ").split())
-        return text[:6000]
+        return text[:4000]
     except Exception as e:
         return f"Fetch error: {e}"
 
@@ -43,7 +47,7 @@ def run_python(code: str) -> str:
         with contextlib.redirect_stdout(buf):
             exec(code, env)
         out = buf.getvalue().strip()
-        return out[:4000] if out else "Executed with no stdout."
+        return out[:3000] if out else "Executed with no stdout."
     except Exception as e:
         return f"Python error: {e}"
 
@@ -72,28 +76,40 @@ def extract_final_answer(text: str) -> str:
 
 class GaiaAgent:
     def __init__(self):
-        self.use_lmstudio = os.getenv("USE_LMSTUDIO", "1").strip() in ("1", "true", "yes")
+        self.lm_base = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1").rstrip("/")
+        self.lm_model = os.getenv("LMSTUDIO_MODEL", "llama-3.2-3b-instruct")
         self.system_instruction = (
-            "You are a precise GAIA benchmark assistant. Use tools when needed to verify facts, "
-            "read pages, or compute values. Follow GAIA formatting rules: output a concise answer "
-            "with no leading articles unless part of a proper name, no units/commas/currency unless "
-            "requested, and no trailing punctuation. End your response with:\n"
-            "FINAL ANSWER: [YOUR FINAL ANSWER]"
+            "You are a precise GAIA benchmark assistant. Use tools (web_search, fetch_url, run_python) "
+            "to verify facts and compute exact answers. Follow the user's exact output format constraints "
+            "(ordering, capitalization, last-name-only, comma-separated lists, no units unless asked). "
+            "End your response with:\nFINAL ANSWER: <exact answer only>"
         )
-        if self.use_lmstudio:
-            self.lm_base = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1").rstrip("/")
-            self.lm_model = os.getenv("LMSTUDIO_MODEL", "llama-3.2-3b-instruct")
-        else:
-            from google import genai
-            from google.genai import types
-            self.client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-            self.model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-            self.config = types.GenerateContentConfig(
-                system_instruction=self.system_instruction,
-                tools=[web_search, fetch_url, run_python, {"google_search": {}}],
-            )
 
-    def _call_lmstudio(self, prompt: str) -> str:
+    def _chat(self, messages, tools=None, max_tokens=512):
+        payload = {
+            "model": self.lm_model,
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            payload["tools"] = tools
+        r = requests.post(f"{self.lm_base}/chat/completions", json=payload, timeout=180)
+        if r.status_code == 400 and "tools" in payload:
+            payload.pop("tools")
+            r = requests.post(f"{self.lm_base}/chat/completions", json=payload, timeout=180)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]
+
+    def __call__(self, question: str, task_id: str = "", file_name: str = "") -> str:
+        prompt = question
+        if file_name:
+            local_file = download_attachment(task_id, file_name)
+            if local_file:
+                prompt += f"\n\nAttached file saved locally at: {local_file} (inspect it using run_python)."
+            else:
+                prompt += f"\n\nNote: Attachment '{file_name}' could not be downloaded from /files/{task_id}."
+
         tools_spec = [
             {
                 "type": "function",
@@ -123,7 +139,7 @@ class GaiaAgent:
                 "type": "function",
                 "function": {
                     "name": "run_python",
-                    "description": "Execute Python code for math or pandas data inspection.",
+                    "description": "Execute Python code for math or reading local files with pandas/open.",
                     "parameters": {
                         "type": "object",
                         "properties": {"code": {"type": "string"}},
@@ -137,27 +153,18 @@ class GaiaAgent:
             "fetch_url": lambda args: fetch_url(args.get("url", "")),
             "run_python": lambda args: run_python(args.get("code", "")),
         }
+
         messages = [
             {"role": "system", "content": self.system_instruction},
             {"role": "user", "content": prompt},
         ]
-        for _ in range(4):
-            payload = {
-                "model": self.lm_model,
-                "messages": messages,
-                "tools": tools_spec,
-                "temperature": 0.0,
-            }
-            r = requests.post(f"{self.lm_base}/chat/completions", json=payload, timeout=180)
-            # Some smaller GGUF templates don't accept `tools` in chat/completions
-            if r.status_code == 400 and "tools" in payload:
-                payload.pop("tools")
-                r = requests.post(f"{self.lm_base}/chat/completions", json=payload, timeout=180)
-            r.raise_for_status()
-            msg = r.json()["choices"][0]["message"]
+        raw_reply = ""
+        for _ in range(5):
+            msg = self._chat(messages, tools=tools_spec, max_tokens=512)
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                return extract_final_answer(msg.get("content", ""))
+                raw_reply = msg.get("content", "")
+                break
             messages.append(msg)
             for tc in tool_calls:
                 tc_id = tc.get("id", "")
@@ -167,38 +174,24 @@ class GaiaAgent:
                 fargs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 out = tool_map[fname](fargs) if fname in tool_map else f"Unknown tool: {fname}"
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": out})
-        return extract_final_answer(messages[-1].get("content", ""))
 
-    def _call_gemini(self, prompt: str) -> str:
-        delays = [10, 20, 40]
-        for attempt in range(len(delays) + 1):
-            try:
-                resp = self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=prompt,
-                    config=self.config,
-                )
-                return extract_final_answer(resp.text or "")
-            except Exception as e:
-                msg = str(e)
-                if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) and attempt < len(delays):
-                    wait = delays[attempt]
-                    print(f"[429 quota hit] Waiting {wait}s before retry...")
-                    time.sleep(wait)
-                    continue
-                raise
-
-    def __call__(self, question: str, task_id: str = "", file_name: str = "") -> str:
-        prompt = question
-        if file_name:
-            local_file = download_attachment(task_id, file_name)
-            if local_file:
-                prompt += f"\n\nAttached file saved locally at: {local_file}"
-            else:
-                prompt += f"\n\nNote: Question references attachment '{file_name}', which could not be downloaded from /files/{task_id}."
-        if self.use_lmstudio:
-            return self._call_lmstudio(prompt)
-        return self._call_gemini(prompt)
+        # Dedicated short formatting pass so 3B models strictly obey GAIA formatting
+        fmt_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Extract ONLY the exact final answer that satisfies the question's formatting rules. "
+                    "No explanations, no labels, no extra words, no trailing period. "
+                    "Output format:\nFINAL ANSWER: <exact answer>"
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Question:\n{question}\n\nDraft reasoning/answer:\n{raw_reply}",
+            },
+        ]
+        formatted = self._chat(fmt_messages, tools=None, max_tokens=96).get("content", raw_reply)
+        return extract_final_answer(formatted)
 
 
 def smoke_test():
@@ -226,7 +219,6 @@ def evaluate_and_submit():
             pred = f"ERROR: {e}"
         print(f"[{i}/{len(questions)}] {tid} -> {pred}")
         answers.append({"task_id": tid, "submitted_answer": pred})
-        time.sleep(1)
     with open("answers_cache.json", "w", encoding="utf-8") as f:
         json.dump(answers, f, indent=2, ensure_ascii=False)
     payload = {"username": username, "agent_code": agent_code, "answers": answers}
