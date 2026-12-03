@@ -64,7 +64,7 @@ def download_attachment(task_id: str, file_name: str):
 
 
 def extract_final_answer(text: str) -> str:
-    text = (text or "").strip()
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
     match = re.search(r"FINAL ANSWER:\s*(.+)", text, flags=re.IGNORECASE)
     ans = match.group(1).strip() if match else (text.splitlines()[-1].strip() if text else "")
     return ans.strip("`\"' .")
@@ -72,7 +72,7 @@ def extract_final_answer(text: str) -> str:
 
 class GaiaAgent:
     def __init__(self):
-        self.use_ollama = os.getenv("USE_OLLAMA", "0").strip() in ("1", "true", "yes")
+        self.use_lmstudio = os.getenv("USE_LMSTUDIO", "1").strip() in ("1", "true", "yes")
         self.system_instruction = (
             "You are a precise GAIA benchmark assistant. Use tools when needed to verify facts, "
             "read pages, or compute values. Follow GAIA formatting rules: output a concise answer "
@@ -80,41 +80,20 @@ class GaiaAgent:
             "requested, and no trailing punctuation. End your response with:\n"
             "FINAL ANSWER: [YOUR FINAL ANSWER]"
         )
-        if not self.use_ollama:
+        if self.use_lmstudio:
+            self.lm_base = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1").rstrip("/")
+            self.lm_model = os.getenv("LMSTUDIO_MODEL", "llama-3.2-3b-instruct")
+        else:
             from google import genai
             from google.genai import types
-            self.genai = genai
-            self.types = types
             self.client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
             self.model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
             self.config = types.GenerateContentConfig(
                 system_instruction=self.system_instruction,
                 tools=[web_search, fetch_url, run_python, {"google_search": {}}],
             )
-        else:
-            self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:14b")
-            self.ollama_url = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 
-    def _call_gemini(self, prompt: str) -> str:
-        delays = [10, 20, 40]
-        for attempt in range(len(delays) + 1):
-            try:
-                resp = self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=prompt,
-                    config=self.config,
-                )
-                return extract_final_answer(resp.text or "")
-            except Exception as e:
-                msg = str(e)
-                if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) and attempt < len(delays):
-                    wait = delays[attempt]
-                    print(f"[429 quota hit] Waiting {wait}s before retry...")
-                    time.sleep(wait)
-                    continue
-                raise
-
-    def _call_ollama(self, prompt: str) -> str:
+    def _call_lmstudio(self, prompt: str) -> str:
         tools_spec = [
             {
                 "type": "function",
@@ -162,27 +141,52 @@ class GaiaAgent:
             {"role": "system", "content": self.system_instruction},
             {"role": "user", "content": prompt},
         ]
-        for _ in range(5):
-            r = requests.post(
-                self.ollama_url,
-                json={"model": self.ollama_model, "messages": messages, "tools": tools_spec, "stream": False},
-                timeout=120,
-            )
+        for _ in range(4):
+            payload = {
+                "model": self.lm_model,
+                "messages": messages,
+                "tools": tools_spec,
+                "temperature": 0.0,
+            }
+            r = requests.post(f"{self.lm_base}/chat/completions", json=payload, timeout=180)
+            # Some smaller GGUF templates don't accept `tools` in chat/completions
+            if r.status_code == 400 and "tools" in payload:
+                payload.pop("tools")
+                r = requests.post(f"{self.lm_base}/chat/completions", json=payload, timeout=180)
             r.raise_for_status()
-            msg = r.json().get("message", {})
+            msg = r.json()["choices"][0]["message"]
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
                 return extract_final_answer(msg.get("content", ""))
             messages.append(msg)
             for tc in tool_calls:
+                tc_id = tc.get("id", "")
                 fn = tc.get("function", {})
                 fname = fn.get("name", "")
-                fargs = fn.get("arguments") or {}
-                if isinstance(fargs, str):
-                    fargs = json.loads(fargs or "{}")
+                raw_args = fn.get("arguments") or "{}"
+                fargs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 out = tool_map[fname](fargs) if fname in tool_map else f"Unknown tool: {fname}"
-                messages.append({"role": "tool", "content": out})
+                messages.append({"role": "tool", "tool_call_id": tc_id, "content": out})
         return extract_final_answer(messages[-1].get("content", ""))
+
+    def _call_gemini(self, prompt: str) -> str:
+        delays = [10, 20, 40]
+        for attempt in range(len(delays) + 1):
+            try:
+                resp = self.client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=self.config,
+                )
+                return extract_final_answer(resp.text or "")
+            except Exception as e:
+                msg = str(e)
+                if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) and attempt < len(delays):
+                    wait = delays[attempt]
+                    print(f"[429 quota hit] Waiting {wait}s before retry...")
+                    time.sleep(wait)
+                    continue
+                raise
 
     def __call__(self, question: str, task_id: str = "", file_name: str = "") -> str:
         prompt = question
@@ -192,8 +196,8 @@ class GaiaAgent:
                 prompt += f"\n\nAttached file saved locally at: {local_file}"
             else:
                 prompt += f"\n\nNote: Question references attachment '{file_name}', which could not be downloaded from /files/{task_id}."
-        if self.use_ollama:
-            return self._call_ollama(prompt)
+        if self.use_lmstudio:
+            return self._call_lmstudio(prompt)
         return self._call_gemini(prompt)
 
 
@@ -222,7 +226,7 @@ def evaluate_and_submit():
             pred = f"ERROR: {e}"
         print(f"[{i}/{len(questions)}] {tid} -> {pred}")
         answers.append({"task_id": tid, "submitted_answer": pred})
-        time.sleep(3)
+        time.sleep(1)
     with open("answers_cache.json", "w", encoding="utf-8") as f:
         json.dump(answers, f, indent=2, ensure_ascii=False)
     payload = {"username": username, "agent_code": agent_code, "answers": answers}
